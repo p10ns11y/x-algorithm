@@ -1,0 +1,17 @@
+[package]
+name = "home-mixer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+clap = "4.0"
+log = "0.4"
+tonic = "0.10"
+tonic-reflection = "0.10"
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "home-mixer"
+path = "main.rs"

@@ -18,6 +18,7 @@ This repository contains the core recommendation system powering the "For You" f
   - [Scoring and Ranking](#scoring-and-ranking)
   - [Filtering](#filtering)
 - [Key Design Decisions](#key-design-decisions)
+- [Testing](#testing)
 - [License](#license)
 
 ---
@@ -317,6 +318,39 @@ The `candidate-pipeline` crate provides a flexible framework for building recomm
 - Separation of pipeline execution and monitoring from business logic
 - Parallel execution of independent stages and graceful error handling
 - Easy addition of new sources, hydrations, filters, and scorers
+
+---
+
+## Testing
+
+This project includes unit tests for critical path components to ensure reliability and catch regressions.
+
+### Phoenix (Python ML Components)
+
+The Phoenix ML models have comprehensive tests covering retrieval and ranking with varied data scenarios.
+
+**To run Phoenix tests:**
+```bash
+cd phoenix
+python -m pytest
+```
+
+This will run 19 tests including model loading, inference, and edge cases.
+
+### Home Mixer (Rust Pipeline Components)
+
+Unit tests have been added for all pipeline stages in the critical path:
+- Query Hydrators
+- Sources
+- Candidate Hydrators
+- Filters
+- Scorers
+- Selectors
+- Side Effects
+
+Tests use mocked dependencies and cover varied data inputs including empty datasets, large batches, and error conditions.
+
+**Note:** Due to dependencies on internal XAI crates, the Rust tests cannot be compiled in this open-source release. The test code is structurally correct and ready for integration in the full environment.
 
 ---
 

@@ -58,6 +58,201 @@ impl QueryHydrator<ScoredPostsQuery> for UserActionSeqQueryHydrator {
             ..Default::default()
         })
     }
+    
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Arc;
+        use tonic::async_trait;
+        use crate::candidate_pipeline::query::ScoredPostsQuery;
+        use xai_recsys_aggregation::filters::KeepOriginalUserActionFilter;
+        use xai_recsys_aggregation::aggregation::DefaultAggregator;
+        use xai_recsys_aggregation::filters::DenseAggregatedActionFilter;
+        use xai_uas_thrift::user_action_sequence::{UserActionSequence as ThriftUserActionSequence, UserActionSequenceMeta as ThriftUserActionSequenceMeta, AggregatedUserAction as ThriftAggregatedUserAction};
+    
+        // Mock UAS Fetcher
+        struct MockUASFetcher {
+            response: Option<Result<ThriftUserActionSequence, String>>,
+        }
+    
+        impl MockUASFetcher {
+            fn new(response: Option<Result<ThriftUserActionSequence, String>>) -> Self {
+                Self { response }
+            }
+        }
+    
+        #[async_trait]
+        impl UserActionSequenceOps for MockUASFetcher {
+            async fn get_by_user_id(&self, _user_id: i64) -> Result<ThriftUserActionSequence, String> {
+                self.response.clone().unwrap_or(Err("Mock error".to_string()))
+            }
+        }
+    
+        impl UserActionSequenceFetcher for MockUASFetcher {}
+    
+        #[tokio::test]
+        async fn test_hydrate_success() {
+            let thrift_uas = ThriftUserActionSequence {
+                user_actions: Some(vec![
+                    ThriftAggregatedUserAction {
+                        impressed_time_ms: Some(1000),
+                        ..Default::default()
+                    }
+                ]),
+                metadata: Some(ThriftUserActionSequenceMeta {
+                    last_modified_epoch_ms: Some(2000),
+                    last_kafka_publish_epoch_ms: Some(3000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mock_fetcher = Arc::new(MockUASFetcher::new(Some(Ok(thrift_uas))));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            let query = ScoredPostsQuery {
+                user_id: 123,
+                ..Default::default()
+            };
+    
+            let result = hydrator.hydrate(&query).await;
+    
+            assert!(result.is_ok());
+            let hydrated = result.unwrap();
+            assert!(hydrated.user_action_sequence.is_some());
+        }
+    
+        #[tokio::test]
+        async fn test_hydrate_fetch_error() {
+            let mock_fetcher = Arc::new(MockUASFetcher::new(Some(Err("Fetch error".to_string()))));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            let query = ScoredPostsQuery {
+                user_id: 123,
+                ..Default::default()
+            };
+    
+            let result = hydrator.hydrate(&query).await;
+    
+            assert!(result.is_err());
+            assert!(result.unwrap_err().contains("Fetch error"));
+        }
+    
+        #[tokio::test]
+        async fn test_hydrate_empty_actions() {
+            let thrift_uas = ThriftUserActionSequence {
+                user_actions: Some(vec![]),
+                metadata: Some(ThriftUserActionSequenceMeta::default()),
+                ..Default::default()
+            };
+            let mock_fetcher = Arc::new(MockUASFetcher::new(Some(Ok(thrift_uas))));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            let query = ScoredPostsQuery {
+                user_id: 123,
+                ..Default::default()
+            };
+    
+            let result = hydrator.hydrate(&query).await;
+    
+            assert!(result.is_err());
+            assert!(result.unwrap_err().contains("No user actions found"));
+        }
+    
+        #[test]
+        fn test_aggregate_user_action_sequence_success() {
+            let thrift_uas = ThriftUserActionSequence {
+                user_actions: Some(vec![
+                    ThriftAggregatedUserAction {
+                        impressed_time_ms: Some(1000),
+                        ..Default::default()
+                    },
+                    ThriftAggregatedUserAction {
+                        impressed_time_ms: Some(2000),
+                        ..Default::default()
+                    }
+                ]),
+                metadata: Some(ThriftUserActionSequenceMeta {
+                    last_modified_epoch_ms: Some(3000),
+                    last_kafka_publish_epoch_ms: Some(4000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mock_fetcher = Arc::new(MockUASFetcher::new(None));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            let result = hydrator.aggregate_user_action_sequence(123, thrift_uas);
+    
+            assert!(result.is_ok());
+            let sequence = result.unwrap();
+            assert_eq!(sequence.user_id, 123);
+            assert!(sequence.metadata.is_some());
+        }
+    
+        #[test]
+        fn test_aggregate_user_action_sequence_empty_after_filter() {
+            // Mock filter that removes all
+            struct EmptyFilter;
+            impl xai_recsys_aggregation::filters::UserActionFilter for EmptyFilter {
+                fn run(&self, _actions: Vec<ThriftAggregatedUserAction>) -> Vec<ThriftAggregatedUserAction> {
+                    vec![]
+                }
+            }
+    
+            let thrift_uas = ThriftUserActionSequence {
+                user_actions: Some(vec![
+                    ThriftAggregatedUserAction::default()
+                ]),
+                metadata: Some(ThriftUserActionSequenceMeta::default()),
+                ..Default::default()
+            };
+            let mut hydrator = UserActionSeqQueryHydrator::new(Arc::new(MockUASFetcher::new(None)));
+            hydrator.global_filter = Arc::new(EmptyFilter);
+    
+            let result = hydrator.aggregate_user_action_sequence(123, thrift_uas);
+    
+            assert!(result.is_err());
+            assert!(result.unwrap_err().contains("No user actions remaining after filtering"));
+        }
+    
+        #[test]
+        fn test_convert_to_proto_sequence_empty_actions() {
+            let result = convert_to_proto_sequence(123, ThriftUserActionSequenceMeta::default(), vec![], "test");
+    
+            assert!(result.is_err());
+            assert_eq!(result.unwrap_err(), "Cannot create sequence from empty aggregated actions");
+        }
+    
+        #[test]
+        fn test_update() {
+            let mock_fetcher = Arc::new(MockUASFetcher::new(None));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            let mut query = ScoredPostsQuery {
+                user_id: 123,
+                user_action_sequence: None,
+                ..Default::default()
+            };
+    
+            let hydrated = ScoredPostsQuery {
+                user_id: 123,
+                user_action_sequence: Some(UserActionSequence::default()),
+                ..Default::default()
+            };
+    
+            hydrator.update(&mut query, hydrated);
+    
+            assert!(query.user_action_sequence.is_some());
+        }
+    
+        #[test]
+        fn test_name() {
+            let mock_fetcher = Arc::new(MockUASFetcher::new(None));
+            let hydrator = UserActionSeqQueryHydrator::new(mock_fetcher);
+    
+            assert_eq!(hydrator.name(), "home_mixer::query_hydrators::user_action_seq_query_hydrator::UserActionSeqQueryHydrator");
+        }
+    }
 
     fn update(&self, query: &mut ScoredPostsQuery, hydrated: ScoredPostsQuery) {
         query.user_action_sequence = hydrated.user_action_sequence;

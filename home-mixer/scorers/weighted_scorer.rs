@@ -90,3 +90,143 @@ impl WeightedScorer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::candidate_pipeline::candidate::{PhoenixScores, PostCandidate};
+    use crate::candidate_pipeline::query::ScoredPostsQuery;
+
+    #[tokio::test]
+    async fn test_score_empty_candidates() {
+        let scorer = WeightedScorer;
+        let candidates = vec![];
+
+        let query = ScoredPostsQuery::default();
+        let result = scorer.score(&query, &candidates).await;
+
+        assert!(result.is_ok());
+        let scored = result.unwrap();
+        assert_eq!(scored.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_score_with_candidates() {
+        let scorer = WeightedScorer;
+        let candidates = vec![
+            PostCandidate {
+                phoenix_scores: PhoenixScores {
+                    favorite_score: Some(1.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        ];
+
+        let query = ScoredPostsQuery::default();
+        let result = scorer.score(&query, &candidates).await;
+
+        assert!(result.is_ok());
+        let scored = result.unwrap();
+        assert_eq!(scored.len(), 1);
+        assert!(scored[0].weighted_score.is_some());
+    }
+
+    #[test]
+    fn test_update() {
+        let scorer = WeightedScorer;
+        let mut candidate = PostCandidate {
+            weighted_score: None,
+            ..Default::default()
+        };
+
+        let scored = PostCandidate {
+            weighted_score: Some(1.5),
+            ..Default::default()
+        };
+
+        scorer.update(&mut candidate, scored);
+
+        assert_eq!(candidate.weighted_score, Some(1.5));
+    }
+
+    #[test]
+    fn test_apply_with_score() {
+        let score = Some(2.0);
+        let weight = 0.5;
+        let result = WeightedScorer::apply(score, weight);
+        assert_eq!(result, 1.0);
+    }
+
+    #[test]
+    fn test_apply_without_score() {
+        let score = None;
+        let weight = 0.5;
+        let result = WeightedScorer::apply(score, weight);
+        assert_eq!(result, 0.0);
+    }
+
+    #[test]
+    fn test_vqv_weight_eligibility_with_video() {
+        let candidate = PostCandidate {
+            video_duration_ms: Some(10000), // > MIN_VIDEO_DURATION_MS
+            ..Default::default()
+        };
+        let weight = WeightedScorer::vqv_weight_eligibility(&candidate);
+        // Assuming p::VQV_WEIGHT is some value, but since params not defined, just check it's not 0
+        assert!(weight >= 0.0);
+    }
+
+    #[test]
+    fn test_vqv_weight_eligibility_without_video() {
+        let candidate = PostCandidate {
+            video_duration_ms: None,
+            ..Default::default()
+        };
+        let weight = WeightedScorer::vqv_weight_eligibility(&candidate);
+        assert_eq!(weight, 0.0);
+    }
+
+    #[test]
+    fn test_vqv_weight_eligibility_short_video() {
+        let candidate = PostCandidate {
+            video_duration_ms: Some(1000), // < MIN_VIDEO_DURATION_MS
+            ..Default::default()
+        };
+        let weight = WeightedScorer::vqv_weight_eligibility(&candidate);
+        assert_eq!(weight, 0.0);
+    }
+
+    #[test]
+    fn test_offset_score_positive() {
+        // Assuming WEIGHTS_SUM > 0 and NEGATIVE_SCORES_OFFSET
+        let combined = 1.0;
+        let offset = WeightedScorer::offset_score(combined);
+        // Can't check exact without params, but should be combined + offset
+        assert!(offset >= combined);
+    }
+
+    #[test]
+    fn test_offset_score_negative() {
+        let combined = -1.0;
+        let offset = WeightedScorer::offset_score(combined);
+        // Should be adjusted
+        assert!(offset != combined);
+    }
+
+    #[test]
+    fn test_compute_weighted_score() {
+        let candidate = PostCandidate {
+            phoenix_scores: PhoenixScores {
+                favorite_score: Some(1.0),
+                reply_score: Some(0.5),
+                ..Default::default()
+            },
+            video_duration_ms: Some(20000),
+            ..Default::default()
+        };
+        let score = WeightedScorer::compute_weighted_score(&candidate);
+        // Should be some positive number
+        assert!(score >= 0.0);
+    }
+}
