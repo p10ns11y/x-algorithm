@@ -1,0 +1,35 @@
+FROM rust:1.82-slim as builder
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y protobuf-compiler && rm -rf /var/lib/apt/lists/*
+
+# Copy workspace Cargo.toml
+COPY Cargo.toml ./
+
+# Copy all Cargo.toml files
+COPY candidate-pipeline/Cargo.toml ./candidate-pipeline/
+COPY home-mixer/Cargo.toml ./home-mixer/
+COPY thunder/Cargo.toml ./thunder/
+COPY mocks/*/Cargo.toml ./mocks/*/
+
+# Copy all source code
+COPY candidate-pipeline/ ./candidate-pipeline/
+COPY home-mixer/ ./home-mixer/
+COPY thunder/ ./thunder/
+COPY mocks/ ./mocks/
+
+# Build home-mixer
+RUN cargo build --release --package xai_home_mixer
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /app/target/release/home-mixer /app/home-mixer
+
+EXPOSE 50051 8080
+CMD ["/app/home-mixer", "--grpc-port", "50051", "--metrics-port", "8080"]

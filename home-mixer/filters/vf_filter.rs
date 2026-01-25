@@ -1,24 +1,25 @@
 use crate::candidate_pipeline::candidate::PostCandidate;
 use crate::candidate_pipeline::query::ScoredPostsQuery;
-use tonic::async_trait;
+use std::pin::Pin;
+use std::future::Future;
 use xai_candidate_pipeline::filter::{Filter, FilterResult};
-use xai_visibility_filtering::models::{Action, FilteredReason};
+use visibility_filtering::models::{Action, FilteredReason};
 
 pub struct VFFilter;
 
-#[async_trait]
 impl Filter<ScoredPostsQuery, PostCandidate> for VFFilter {
-    #[xai_stats_macro::receive_stats]
-    async fn filter(
-        &self,
-        _query: &ScoredPostsQuery,
+    fn filter<'a>(
+        &'a self,
+        _query: &'a ScoredPostsQuery,
         candidates: Vec<PostCandidate>,
-    ) -> Result<FilterResult<PostCandidate>, String> {
-        let (removed, kept): (Vec<_>, Vec<_>) = candidates
-            .into_iter()
-            .partition(|c| should_drop(&c.visibility_reason));
+    ) -> Pin<Box<dyn Future<Output = Result<FilterResult<PostCandidate>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let (removed, kept): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|c| should_drop(&c.visibility_reason));
 
-        Ok(FilterResult { kept, removed })
+            Ok(FilterResult { kept, removed })
+        })
     }
 }
 

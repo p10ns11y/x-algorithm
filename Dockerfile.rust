@@ -1,0 +1,35 @@
+# Multi-stage build for Rust services
+FROM rust:1.75-slim as builder
+
+WORKDIR /app
+
+# Copy Cargo.toml files first for better caching
+COPY Cargo.toml ./
+COPY candidate-pipeline/Cargo.toml ./candidate-pipeline/
+COPY home-mixer/Cargo.toml ./home-mixer/
+COPY thunder/Cargo.toml ./thunder/
+
+# Copy source code
+COPY candidate-pipeline/ ./candidate-pipeline/
+COPY home-mixer/ ./home-mixer/
+COPY thunder/ ./thunder/
+
+# Build the application
+RUN cargo build --release
+
+# Runtime stage
+FROM debian:bookworm-slim
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy the built binary (adjust the binary name as needed)
+COPY --from=builder /app/target/release/home-mixer /app/home-mixer
+COPY --from=builder /app/target/release/thunder /app/thunder
+
+# Default to home-mixer, can be overridden
+CMD ["/app/home-mixer"]

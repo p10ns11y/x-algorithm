@@ -1,0 +1,16 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Copy Phoenix code
+COPY phoenix/ /app/
+
+# Install uv and dependencies
+RUN pip install uv
+RUN uv sync
+
+# Expose ports for prediction and retrieval services
+EXPOSE 50053 50054
+
+# Default command will be overridden in docker-compose
+CMD ["uv", "run", "python", "--version"]

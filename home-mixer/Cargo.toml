@@ -1,0 +1,48 @@
+[package]
+name = "xai_home_mixer"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "xai_home_mixer"
+path = "lib.rs"
+
+[[bin]]
+name = "home-mixer"
+path = "main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1.74"
+clap = { version = "4.0", features = ["derive"] }
+futures = "0.3"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.0", features = ["full"] }
+tonic = "0.12"
+prost = "0.13"
+axum = "0.7"
+
+# Local crates
+xai_candidate_pipeline = { path = "../candidate-pipeline" }
+xai_home_mixer_proto = { path = "../mocks/home_mixer_proto" }  # Mock proto
+
+# Mock clients (we'll create these)
+gizmoduck_client = { path = "../mocks/gizmoduck_client" }
+phoenix_prediction_client = { path = "../mocks/phoenix_prediction_client" }
+phoenix_retrieval_client = { path = "../mocks/phoenix_retrieval_client" }
+strato_client = { path = "../mocks/strato_client" }
+tes_client = { path = "../mocks/tes_client" }
+uas_fetcher = { path = "../mocks/uas_fetcher" }
+thunder_client = { path = "../mocks/thunder_client" }
+vf_client = { path = "../mocks/vf_client" }
+xai_recsys_proto = { path = "../mocks/xai_recsys_proto" }
+
+# External crates that might need mocking
+xai_http_server = { path = "../mocks/xai_http_server" }
+xai_init_utils = { path = "../mocks/xai_init_utils" }
+# xai_stats_macro = "0.1"   # Mock - not implemented yet
+visibility_filtering = { path = "../mocks/visibility_filtering" }
+
+[build-dependencies]
+tonic-build = "0.12"

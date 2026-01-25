@@ -1,5 +1,6 @@
 use std::any::{Any, type_name_of_val};
-use tonic::async_trait;
+use std::pin::Pin;
+use std::future::Future;
 
 use crate::util;
 
@@ -9,7 +10,6 @@ pub struct FilterResult<C> {
 }
 
 /// Filters run sequentially and partition candidates into kept and removed sets
-#[async_trait]
 pub trait Filter<Q, C>: Any + Send + Sync
 where
     Q: Clone + Send + Sync + 'static,
@@ -23,7 +23,7 @@ where
     /// Filter candidates by evaluating each against some criteria.
     /// Returns a FilterResult containing kept candidates (which continue to the next stage)
     /// and removed candidates (which are excluded from further processing).
-    async fn filter(&self, query: &Q, candidates: Vec<C>) -> Result<FilterResult<C>, String>;
+    fn filter<'a>(&'a self, query: &'a Q, candidates: Vec<C>) -> Pin<Box<dyn Future<Output = Result<FilterResult<C>, String>> + Send + 'a>>;
 
     /// Returns a stable name for logging/metrics.
     fn name(&self) -> &'static str {

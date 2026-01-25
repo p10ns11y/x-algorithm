@@ -1,0 +1,14 @@
+# Basic mock service using Python
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install dependencies
+RUN pip install grpcio grpcio-tools
+
+# Copy mock service script
+COPY mocks/mock_service.py /app/
+
+EXPOSE 50055-50059
+
+CMD ["python", "mocks/mock_service.py"]

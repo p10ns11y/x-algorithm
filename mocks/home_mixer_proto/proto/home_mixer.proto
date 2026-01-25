@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package xai.home_mixer;
+
+service ScoredPostsService {
+  rpc GetScoredPosts (ScoredPostsQuery) returns (ScoredPostsResponse);
+}
+
+message ScoredPostsQuery {
+  int64 viewer_id = 1;
+  string client_app_id = 2;
+  string country_code = 3;
+  string language_code = 4;
+  repeated int64 seen_ids = 5;
+  repeated int64 served_ids = 6;
+  bool in_network_only = 7;
+  bool is_bottom_request = 8;
+  repeated int64 bloom_filter_entries = 9;
+}
+
+message ScoredPostsResponse {
+  repeated ScoredPost scored_posts = 1;
+}
+
+message ScoredPost {
+  uint64 tweet_id = 1;
+  int64 author_id = 2;
+  uint64 retweeted_tweet_id = 3;
+  int64 retweeted_user_id = 4;
+  uint64 in_reply_to_tweet_id = 5;
+  float score = 6;
+  bool in_network = 7;
+  int32 served_type = 8;
+  uint64 last_scored_timestamp_ms = 9;
+  uint64 prediction_request_id = 10;
+  repeated int64 ancestors = 11;
+  repeated string screen_names = 12;
+  VisibilityReason visibility_reason = 13;
+}
+
+message VisibilityReason {
+  // Placeholder - visibility filtering reasons
+}
+
+message ImpressionBloomFilterEntry {
+  // Placeholder - bloom filter entry for impression tracking
+  repeated uint64 hashes = 1;
+}

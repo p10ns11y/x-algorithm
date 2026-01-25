@@ -320,6 +320,22 @@ The `candidate-pipeline` crate provides a flexible framework for building recomm
 
 ---
 
+## Running Locally
+
+For development and testing, you can run the entire system locally using Docker and mock services. See [README.local.md](README.local.md) for detailed setup instructions.
+
+The local setup includes:
+- **Home Mixer**: Main orchestration service
+- **Thunder**: In-memory post store
+- **Phoenix**: ML models for prediction and retrieval
+- **Mock services**: All external dependencies (Gizmoduck, Strato, TES, etc.)
+- **Kafka**: Message broker for real-time data
+
+Quick start:
+```bash
+docker-compose up --build
+```
+
 ## License
 
 This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for details.

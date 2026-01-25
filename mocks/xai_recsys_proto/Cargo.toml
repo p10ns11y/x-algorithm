@@ -1,0 +1,12 @@
+[package]
+name = "xai_recsys_proto"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "xai_recsys_proto"
+path = "src/lib.rs"
+
+[dependencies]
+prost = "0.13"
+serde = { version = "1.0", features = ["derive"] }

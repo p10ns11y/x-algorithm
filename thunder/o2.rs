@@ -1,0 +1,1 @@
+// Stub o2 module

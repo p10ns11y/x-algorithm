@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "candidate-pipeline",
+    "home-mixer",
+    "thunder",
+    "mocks/home_mixer_proto",
+    "mocks/thunder_client",
+    "mocks/phoenix_prediction_client",
+    "mocks/phoenix_retrieval_client",
+    "mocks/strato_client",
+    "mocks/gizmoduck_client",
+    "mocks/tes_client",
+    "mocks/uas_fetcher",
+    "mocks/vf_client",
+    "mocks/visibility_filtering",
+    "mocks/xai_http_server",
+    "mocks/xai_init_utils",
+    "mocks/xai_recsys_proto",
+]

@@ -2,7 +2,8 @@ use crate::candidate_pipeline::candidate::PostCandidate;
 use crate::candidate_pipeline::query::ScoredPostsQuery;
 use crate::util::snowflake;
 use std::time::Duration;
-use tonic::async_trait;
+use std::pin::Pin;
+use std::future::Future;
 use xai_candidate_pipeline::filter::{Filter, FilterResult};
 
 /// Filter that removes tweets older than a specified duration.
@@ -22,17 +23,18 @@ impl AgeFilter {
     }
 }
 
-#[async_trait]
 impl Filter<ScoredPostsQuery, PostCandidate> for AgeFilter {
-    async fn filter(
-        &self,
-        _query: &ScoredPostsQuery,
+    fn filter<'a>(
+        &'a self,
+        _query: &'a ScoredPostsQuery,
         candidates: Vec<PostCandidate>,
-    ) -> Result<FilterResult<PostCandidate>, String> {
-        let (kept, removed): (Vec<_>, Vec<_>) = candidates
-            .into_iter()
-            .partition(|c| self.is_within_age(c.tweet_id));
+    ) -> Pin<Box<dyn Future<Output = Result<FilterResult<PostCandidate>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let (kept, removed): (Vec<_>, Vec<_>) = candidates
+                .into_iter()
+                .partition(|c| self.is_within_age(c.tweet_id));
 
-        Ok(FilterResult { kept, removed })
+            Ok(FilterResult { kept, removed })
+        })
     }
 }

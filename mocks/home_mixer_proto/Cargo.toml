@@ -1,0 +1,15 @@
+[package]
+name = "xai_home_mixer_proto"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "xai_home_mixer_proto"
+path = "src/lib.rs"
+
+[dependencies]
+prost = "0.13"
+tonic = "0.12"
+
+[build-dependencies]
+tonic-build = "0.12"
