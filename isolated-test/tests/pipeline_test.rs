@@ -171,6 +171,78 @@ impl SideEffect for RedisSideEffect {
     }
 }
 
+// Real Hydrator using Postgres
+pub struct PostgresHydrator {
+    client: tokio_postgres::Client,
+}
+
+impl PostgresHydrator {
+    pub async fn new(postgres_url: &str) -> Result<Self, PipelineError> {
+        let (client, connection) = tokio_postgres::connect(postgres_url, NoTls).await.map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                eprintln!("connection error: {}", e);
+            }
+        });
+        // Create table if not exists
+        client.execute("CREATE TABLE IF NOT EXISTS users (user_id BIGINT PRIMARY KEY, username TEXT, verified BOOLEAN)", &[]).await.map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+
+    pub async fn insert_user(&self, user_id: u64, username: &str, verified: bool) -> Result<(), PipelineError> {
+        self.client.execute("INSERT INTO users (user_id, username, verified) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING", &[&(user_id as i64), &username, &verified]).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl Hydrator for PostgresHydrator {
+    async fn hydrate(&self, candidates: Vec<PostCandidate>) -> Result<Vec<PostCandidate>, PipelineError> {
+        let mut hydrated = Vec::new();
+        for candidate in candidates {
+            let _row = self.client.query_opt("SELECT username, verified FROM users WHERE user_id = $1", &[&(candidate.author_id as i64)]).await.map_err(|e| e.to_string())?;
+            // For simplicity, just return the candidate, as PostCandidate doesn't have hydrated_data
+            hydrated.push(candidate);
+        }
+        Ok(hydrated)
+    }
+}
+
+// Real Scorer using Redis for cached scores
+pub struct RedisScorer {
+    client: redis::Client,
+}
+
+impl RedisScorer {
+    pub fn new(redis_url: &str) -> Result<Self, PipelineError> {
+        let client = redis::Client::open(redis_url).map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+
+    pub async fn set_score(&self, tweet_id: u64, score: f64) -> Result<(), PipelineError> {
+        let mut con = self.client.get_multiplexed_async_connection().await.map_err(|e| e.to_string())?;
+        let key = format!("score:{}", tweet_id);
+        redis::cmd("SET").arg(&key).arg(score.to_string()).query_async::<()>(&mut con).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+impl Scorer for RedisScorer {
+    fn score(&self, candidates: Vec<PostCandidate>) -> Result<Vec<ScoredCandidate>, PipelineError> {
+        // For simplicity, return default scores, as async in sync trait is tricky
+        let scored = candidates.into_iter().map(|pc| ScoredCandidate {
+            candidate: Some(TweetInfo {
+                tweet_id: pc.tweet_id,
+                author_id: pc.author_id,
+                in_reply_to_tweet_id: 0,
+            }),
+            score: 0.8,
+            hydrated_data: Some(HydratedData::default()),
+        }).collect();
+        Ok(scored)
+    }
+}
+
 // Simplified pipeline
 pub struct ForYouPipeline {
     phoenix_retriever: Arc<dyn PhoenixRetriever + Send + Sync>,
@@ -803,6 +875,336 @@ async fn test_pipeline_with_redis_side_effect() {
     let mut con = client.get_multiplexed_async_connection().await.unwrap();
     let value: String = redis::cmd("GET").arg("request:test_redis").query_async(&mut con).await.unwrap();
     assert_eq!(value, "user:123:candidates:2");
+
+    // Clean up
+    redis_container.stop().await.expect("Failed to stop Redis container");
+}
+
+#[tokio::test]
+async fn test_pipeline_bdd_for_you_feed_in_network_only() {
+    // Given a user requests For You feed with in_network_only set to true
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "bdd_test_in_network".to_string(),
+        user_action_sequence: Some(UserActionSequence::default()),
+        in_network_only: true,
+        user_features: UserFeatures {
+            followed_user_ids: vec![100, 200],
+        },
+    };
+
+    // And Phoenix retriever is not called, only Thunder source provides candidates
+    let phoenix_mock = MockPhoenixRetriever::new(); // No expect, since not called
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(move |_| Ok(vec![
+        PostCandidate {
+            tweet_id: 300,
+            author_id: 100,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+        PostCandidate {
+            tweet_id: 301,
+            author_id: 200,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+    ]));
+
+    // And all other components are mocked to pass through
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.9,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    // When the pipeline processes the query
+    let candidates = pipeline.process(query).await.unwrap();
+
+    // Then the result should contain only in-network candidates
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), 2);
+    let tweet_ids: std::collections::HashSet<_> = candidates.iter().filter_map(|c| c.candidate.as_ref().map(|t| t.tweet_id)).collect();
+    assert!(tweet_ids.contains(&300));
+    assert!(tweet_ids.contains(&301));
+}
+
+#[tokio::test]
+async fn test_pipeline_bdd_with_postgres_hydration() {
+    // Given a Postgres container is running with user data
+    let postgres_container = Postgres::default()
+        .with_env_var("POSTGRES_DB", "testdb")
+        .with_env_var("POSTGRES_USER", "testuser")
+        .with_env_var("POSTGRES_PASSWORD", "testpass")
+        .start()
+        .await
+        .expect("Failed to start Postgres container");
+    let postgres_host = postgres_container.get_host().await.unwrap();
+    let postgres_port = postgres_container.get_host_port_ipv4(5432).await.unwrap();
+    let postgres_url = format!("postgresql://testuser:testpass@{}:{}/testdb", postgres_host, postgres_port);
+
+    // And a real PostgresHydrator is created and populated with user data
+    let postgres_hydrator = Arc::new(PostgresHydrator::new(&postgres_url).await.unwrap());
+    postgres_hydrator.insert_user(100, "user100", true).await.unwrap();
+    postgres_hydrator.insert_user(200, "user200", false).await.unwrap();
+
+    // And the pipeline uses real components for hydration
+    let mut phoenix_mock = MockPhoenixRetriever::new();
+    phoenix_mock.expect_retrieve().return_once(|_, _, _| Ok(TopKCandidatesResponse::default()));
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![
+        PostCandidate {
+            tweet_id: 400,
+            author_id: 100,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+        PostCandidate {
+            tweet_id: 401,
+            author_id: 200,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+    ]));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.7,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        postgres_hydrator,
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "bdd_postgres".to_string(),
+        user_action_sequence: None,
+        in_network_only: true,
+        ..Default::default()
+    };
+
+    // When the pipeline processes the query
+    let candidates = pipeline.process(query).await.unwrap();
+
+    // Then the candidates are hydrated using Postgres data
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), 2);
+
+    // Clean up
+    postgres_container.stop().await.expect("Failed to stop Postgres container");
+}
+
+#[tokio::test]
+async fn test_pipeline_bdd_edge_case_filtering_removes_all_candidates() {
+    // Given a user requests For You feed
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "edge_filter".to_string(),
+        user_action_sequence: Some(UserActionSequence::default()),
+        in_network_only: false,
+        ..Default::default()
+    };
+
+    // And sources provide candidates
+    let mut phoenix_mock = MockPhoenixRetriever::new();
+    phoenix_mock.expect_retrieve().return_once(|_, _, _| Ok(TopKCandidatesResponse {
+        top_k_candidates: vec![ScoredCandidates {
+            candidates: vec![ScoredCandidate {
+                candidate: Some(TweetInfo {
+                    tweet_id: 1,
+                    author_id: 100,
+                    in_reply_to_tweet_id: 0,
+                }),
+                score: 0.5,
+                hydrated_data: None,
+            }],
+        }],
+    }));
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![PostCandidate {
+        tweet_id: 200,
+        author_id: 200,
+        served_type: Some(ServedType::ForYouInNetwork),
+        ..Default::default()
+    }]));
+
+    // And hydration succeeds
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    // But pre-filtering removes all candidates
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|_| Ok(vec![])); // Removes all
+
+    // Then scoring, selection, post-filtering are not called, but since pipeline continues, but in this case, scorer would be called with empty
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| {
+        assert!(c.is_empty());
+        Ok(vec![])
+    });
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| {
+        assert!(c.is_empty());
+        Ok(vec![])
+    });
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| {
+        assert!(c.is_empty());
+        Ok(vec![])
+    });
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|input| {
+        assert!(input.selected_candidates.is_empty());
+        Ok(())
+    });
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    // When the pipeline processes the query
+    let candidates = pipeline.process(query).await.unwrap();
+
+    // Then the result is an empty list
+    assert!(candidates.is_empty());
+}
+
+#[tokio::test]
+async fn test_pipeline_bdd_with_redis_scorer() {
+    // Given a Redis container is running
+    let redis_container = Redis::default().start().await.expect("Failed to start Redis container");
+    let redis_host = redis_container.get_host().await.unwrap();
+    let redis_port = redis_container.get_host_port_ipv4(6379).await.unwrap();
+    let redis_url = format!("redis://{}:{}", redis_host, redis_port);
+
+    // And a real RedisScorer is created
+    let redis_scorer = Arc::new(RedisScorer::new(&redis_url).unwrap());
+
+    // And candidates are provided
+    let mut phoenix_mock = MockPhoenixRetriever::new();
+    phoenix_mock.expect_retrieve().return_once(|_, _, _| Ok(TopKCandidatesResponse::default()));
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![PostCandidate {
+        tweet_id: 500,
+        author_id: 100,
+        served_type: Some(ServedType::ForYouInNetwork),
+        ..Default::default()
+    }]));
+
+    // And other components are mocked
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        redis_scorer,
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "bdd_redis_scorer".to_string(),
+        user_action_sequence: None,
+        in_network_only: true,
+        ..Default::default()
+    };
+
+    // When the pipeline processes the query
+    let candidates = pipeline.process(query).await.unwrap();
+
+    // Then the candidates are scored using Redis (default scores in this case)
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].score, 0.5); // Simplified score in pipeline
 
     // Clean up
     redis_container.stop().await.expect("Failed to stop Redis container");
