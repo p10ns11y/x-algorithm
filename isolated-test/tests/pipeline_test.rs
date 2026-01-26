@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio_postgres::NoTls;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
@@ -70,6 +71,26 @@ pub struct ScoredCandidates {
 pub struct ScoredCandidate {
     pub candidate: Option<TweetInfo>,
     pub score: f64,
+    pub hydrated_data: Option<HydratedData>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HydratedData {
+    pub core_data: Option<CoreData>,
+    pub author_info: Option<AuthorInfo>,
+    // Add more as needed
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CoreData {
+    pub text: String,
+    pub media: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AuthorInfo {
+    pub username: String,
+    pub verified: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,23 +112,101 @@ pub trait ThunderSource {
     fn get_candidates(&self, query: &UserQuery) -> Result<Vec<PostCandidate>, PipelineError>;
 }
 
+#[mockall::automock]
+#[async_trait::async_trait]
+pub trait Hydrator {
+    async fn hydrate(&self, candidates: Vec<PostCandidate>) -> Result<Vec<PostCandidate>, PipelineError>;
+}
+
+#[mockall::automock]
+pub trait Filter {
+    fn filter(&self, candidates: Vec<PostCandidate>) -> Result<Vec<PostCandidate>, PipelineError>;
+}
+
+#[mockall::automock]
+pub trait Scorer {
+    fn score(&self, candidates: Vec<PostCandidate>) -> Result<Vec<ScoredCandidate>, PipelineError>;
+}
+
+#[mockall::automock]
+pub trait Selector {
+    fn select(&self, candidates: Vec<ScoredCandidate>, k: usize) -> Result<Vec<ScoredCandidate>, PipelineError>;
+}
+
+#[mockall::automock]
+#[async_trait::async_trait]
+pub trait SideEffect {
+    async fn execute(&self, input: SideEffectInput) -> Result<(), PipelineError>;
+}
+
+#[derive(Clone, Debug)]
+pub struct SideEffectInput {
+    pub request_id: String,
+    pub user_id: i64,
+    pub selected_candidates: Vec<ScoredCandidate>,
+}
+
 pub struct Channel; // Placeholder
+
+// Real SideEffect using Redis
+pub struct RedisSideEffect {
+    client: redis::Client,
+}
+
+impl RedisSideEffect {
+    pub fn new(redis_url: &str) -> Result<Self, PipelineError> {
+        let client = redis::Client::open(redis_url).map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait::async_trait]
+impl SideEffect for RedisSideEffect {
+    async fn execute(&self, input: SideEffectInput) -> Result<(), PipelineError> {
+        let mut con = self.client.get_multiplexed_async_connection().await.map_err(|e| e.to_string())?;
+        let key = format!("request:{}", input.request_id);
+        let value = format!("user:{}:candidates:{}", input.user_id, input.selected_candidates.len());
+        redis::cmd("SET").arg(&key).arg(&value).query_async::<()>(&mut con).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
 
 // Simplified pipeline
 pub struct ForYouPipeline {
     phoenix_retriever: Arc<dyn PhoenixRetriever + Send + Sync>,
     thunder_source: Arc<dyn ThunderSource + Send + Sync>,
+    hydrator: Arc<dyn Hydrator + Send + Sync>,
+    pre_filter: Arc<dyn Filter + Send + Sync>,
+    scorer: Arc<dyn Scorer + Send + Sync>,
+    selector: Arc<dyn Selector + Send + Sync>,
+    post_filter: Arc<dyn Filter + Send + Sync>,
+    side_effect: Arc<dyn SideEffect + Send + Sync>,
 }
 
 impl ForYouPipeline {
-    pub fn new(phoenix_retriever: Arc<dyn PhoenixRetriever + Send + Sync>, thunder_source: Arc<dyn ThunderSource + Send + Sync>) -> Self {
+    pub fn new(
+        phoenix_retriever: Arc<dyn PhoenixRetriever + Send + Sync>,
+        thunder_source: Arc<dyn ThunderSource + Send + Sync>,
+        hydrator: Arc<dyn Hydrator + Send + Sync>,
+        pre_filter: Arc<dyn Filter + Send + Sync>,
+        scorer: Arc<dyn Scorer + Send + Sync>,
+        selector: Arc<dyn Selector + Send + Sync>,
+        post_filter: Arc<dyn Filter + Send + Sync>,
+        side_effect: Arc<dyn SideEffect + Send + Sync>,
+    ) -> Self {
         Self {
             phoenix_retriever,
             thunder_source,
+            hydrator,
+            pre_filter,
+            scorer,
+            selector,
+            post_filter,
+            side_effect,
         }
     }
 
-    pub async fn process(&self, query: UserQuery) -> Result<Vec<PostCandidate>, PipelineError> {
+    pub async fn process(&self, query: UserQuery) -> Result<Vec<ScoredCandidate>, PipelineError> {
         let mut candidates = Vec::new();
 
         // Phoenix retriever (out-of-network)
@@ -141,7 +240,57 @@ impl ForYouPipeline {
             Err(e) => return Err(e),
         }
 
-        Ok(candidates)
+        // Deduplicate by tweet_id
+        let mut seen = HashSet::new();
+        candidates.retain(|c| seen.insert(c.tweet_id));
+
+        // Hydration
+        candidates = self.hydrator.hydrate(candidates).await?;
+
+        // Pre-scoring filtering
+        candidates = self.pre_filter.filter(candidates)?;
+
+        // Scoring
+        let mut scored_candidates = self.scorer.score(candidates)?;
+
+        // Selection
+        scored_candidates = self.selector.select(scored_candidates, 10)?;
+
+        // Post-selection filtering
+        let post_candidates: Vec<PostCandidate> = scored_candidates.iter().map(|sc| {
+            if let Some(tweet_info) = &sc.candidate {
+                PostCandidate {
+                    tweet_id: tweet_info.tweet_id,
+                    author_id: tweet_info.author_id,
+                    served_type: Some(ServedType::ForYouPhoenixRetrieval), // Simplified
+                    ..Default::default()
+                }
+            } else {
+                PostCandidate::default()
+            }
+        }).collect();
+        let filtered_post_candidates = self.post_filter.filter(post_candidates)?;
+        // Map back to ScoredCandidate, but simplified
+        let final_scored_candidates: Vec<ScoredCandidate> = filtered_post_candidates.into_iter().map(|pc| {
+            ScoredCandidate {
+                candidate: Some(TweetInfo {
+                    tweet_id: pc.tweet_id,
+                    author_id: pc.author_id,
+                    in_reply_to_tweet_id: 0,
+                }),
+                score: 0.5, // Simplified
+                hydrated_data: Some(HydratedData::default()),
+            }
+        }).collect();
+
+        // Side effects
+        self.side_effect.execute(SideEffectInput {
+            request_id: query.request_id.clone(),
+            user_id: query.user_id,
+            selected_candidates: final_scored_candidates.clone(),
+        }).await?;
+
+        Ok(final_scored_candidates)
     }
 }
 
@@ -158,6 +307,7 @@ async fn test_pipeline_happy_path() {
                     in_reply_to_tweet_id: 0,
                 }),
                 score: 0.5,
+                hydrated_data: None,
             }],
         }],
     }));
@@ -170,7 +320,42 @@ async fn test_pipeline_happy_path() {
         ..Default::default()
     }]));
 
-    let pipeline = ForYouPipeline::new(Arc::new(phoenix_mock), Arc::new(thunder_mock));
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
 
     let query = ScoredPostsQuery {
         user_id: 123,
@@ -184,8 +369,10 @@ async fn test_pipeline_happy_path() {
 
     assert!(!candidates.is_empty());
     assert_eq!(candidates.len(), 2); // Phoenix + Thunder
-    assert!(candidates.iter().any(|c| matches!(c.served_type, Some(ServedType::ForYouPhoenixRetrieval))));
-    assert!(candidates.iter().any(|c| matches!(c.served_type, Some(ServedType::ForYouInNetwork))));
+    // Since we changed to ScoredCandidate, check tweet_ids
+    let tweet_ids: std::collections::HashSet<_> = candidates.iter().filter_map(|c| c.candidate.as_ref().map(|t| t.tweet_id)).collect();
+    assert!(tweet_ids.contains(&1));
+    assert!(tweet_ids.contains(&200));
 }
 
 #[tokio::test]
@@ -201,7 +388,42 @@ async fn test_pipeline_one_source_empty() {
         ..Default::default()
     }]));
 
-    let pipeline = ForYouPipeline::new(Arc::new(phoenix_mock), Arc::new(thunder_mock));
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
 
     let query = ScoredPostsQuery {
         user_id: 123,
@@ -215,7 +437,96 @@ async fn test_pipeline_one_source_empty() {
 
     assert!(!candidates.is_empty());
     assert_eq!(candidates.len(), 1); // Only Thunder
-    assert!(candidates.iter().all(|c| matches!(c.served_type, Some(ServedType::ForYouInNetwork))));
+    let tweet_ids: std::collections::HashSet<_> = candidates.iter().filter_map(|c| c.candidate.as_ref().map(|t| t.tweet_id)).collect();
+    assert!(tweet_ids.contains(&200));
+}
+
+#[tokio::test]
+async fn test_pipeline_deduplication() {
+    let mut phoenix_mock = MockPhoenixRetriever::new();
+    phoenix_mock.expect_retrieve().return_once(|_, _, _| Ok(TopKCandidatesResponse {
+        top_k_candidates: vec![ScoredCandidates {
+            candidates: vec![ScoredCandidate {
+                candidate: Some(TweetInfo {
+                    tweet_id: 1,
+                    author_id: 100,
+                    in_reply_to_tweet_id: 0,
+                }),
+                score: 0.5,
+                hydrated_data: None,
+            }],
+        }],
+    }));
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![
+        PostCandidate {
+            tweet_id: 1, // Overlapping
+            author_id: 200,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+        PostCandidate {
+            tweet_id: 2,
+            author_id: 201,
+            served_type: Some(ServedType::ForYouInNetwork),
+            ..Default::default()
+        },
+    ]));
+
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "test".to_string(),
+        user_action_sequence: Some(UserActionSequence::default()),
+        in_network_only: false,
+        ..Default::default()
+    };
+
+    let candidates = pipeline.process(query).await.unwrap();
+
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), 2); // Deduplicated: 1 from Phoenix, 2 from Thunder
+    let tweet_ids: std::collections::HashSet<_> = candidates.iter().filter_map(|c| c.candidate.as_ref().map(|t| t.tweet_id)).collect();
+    assert_eq!(tweet_ids.len(), 2);
+    assert!(tweet_ids.contains(&1));
+    assert!(tweet_ids.contains(&2));
 }
 
 #[tokio::test]
@@ -226,7 +537,42 @@ async fn test_pipeline_error_case() {
     let mut thunder_mock = MockThunderSource::new();
     thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![]));
 
-    let pipeline = ForYouPipeline::new(Arc::new(phoenix_mock), Arc::new(thunder_mock));
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
 
     let query = ScoredPostsQuery {
         user_id: 123,
@@ -239,6 +585,71 @@ async fn test_pipeline_error_case() {
     let result = pipeline.process(query).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), "Phoenix error");
+}
+
+#[tokio::test]
+async fn test_pipeline_in_network_only() {
+    let phoenix_mock = MockPhoenixRetriever::new(); // No expect_retrieve, since it should not be called
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![PostCandidate {
+        tweet_id: 200,
+        author_id: 200,
+        served_type: Some(ServedType::ForYouInNetwork),
+        ..Default::default()
+    }]));
+
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut side_effect_mock = MockSideEffect::new();
+    side_effect_mock.expect_execute().return_once(|_| Ok(()));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        Arc::new(side_effect_mock),
+    );
+
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "test".to_string(),
+        user_action_sequence: Some(UserActionSequence::default()),
+        in_network_only: true,
+        ..Default::default()
+    };
+
+    let candidates = pipeline.process(query).await.unwrap();
+
+    assert!(!candidates.is_empty());
+    assert_eq!(candidates.len(), 1);
+    let tweet_ids: std::collections::HashSet<_> = candidates.iter().filter_map(|c| c.candidate.as_ref().map(|t| t.tweet_id)).collect();
+    assert!(tweet_ids.contains(&200));
 }
 
 #[tokio::test]
@@ -304,4 +715,95 @@ async fn test_integration_with_external_services() {
     kafka_container.stop().await.expect("Failed to stop Kafka container");
     redis_container.stop().await.expect("Failed to stop Redis container");
     postgres_container.stop().await.expect("Failed to stop Postgres container");
+}
+
+#[tokio::test]
+async fn test_pipeline_with_redis_side_effect() {
+    // Start Redis container
+    let redis_container = Redis::default().start().await.expect("Failed to start Redis container");
+    let redis_host = redis_container.get_host().await.unwrap();
+    let redis_port = redis_container.get_host_port_ipv4(6379).await.unwrap();
+    let redis_url = format!("redis://{}:{}", redis_host, redis_port);
+
+    // Create real Redis side effect
+    let redis_side_effect = Arc::new(RedisSideEffect::new(&redis_url).unwrap());
+
+    // Mocks for other components
+    let mut phoenix_mock = MockPhoenixRetriever::new();
+    phoenix_mock.expect_retrieve().return_once(|_, _, _| Ok(TopKCandidatesResponse {
+        top_k_candidates: vec![ScoredCandidates {
+            candidates: vec![ScoredCandidate {
+                candidate: Some(TweetInfo {
+                    tweet_id: 1,
+                    author_id: 100,
+                    in_reply_to_tweet_id: 0,
+                }),
+                score: 0.5,
+                hydrated_data: None,
+            }],
+        }],
+    }));
+
+    let mut thunder_mock = MockThunderSource::new();
+    thunder_mock.expect_get_candidates().return_once(|_| Ok(vec![PostCandidate {
+        tweet_id: 200,
+        author_id: 200,
+        served_type: Some(ServedType::ForYouInNetwork),
+        ..Default::default()
+    }]));
+
+    let mut hydrator_mock = MockHydrator::new();
+    hydrator_mock.expect_hydrate().return_once(|c| Ok(c));
+
+    let mut pre_filter_mock = MockFilter::new();
+    pre_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let mut scorer_mock = MockScorer::new();
+    scorer_mock.expect_score().return_once(|c| Ok(c.into_iter().map(|pc| ScoredCandidate {
+        candidate: Some(TweetInfo {
+            tweet_id: pc.tweet_id,
+            author_id: pc.author_id,
+            in_reply_to_tweet_id: 0,
+        }),
+        score: 0.5,
+        hydrated_data: Some(HydratedData::default()),
+    }).collect()));
+
+    let mut selector_mock = MockSelector::new();
+    selector_mock.expect_select().return_once(|c, _| Ok(c));
+
+    let mut post_filter_mock = MockFilter::new();
+    post_filter_mock.expect_filter().return_once(|c| Ok(c));
+
+    let pipeline = ForYouPipeline::new(
+        Arc::new(phoenix_mock),
+        Arc::new(thunder_mock),
+        Arc::new(hydrator_mock),
+        Arc::new(pre_filter_mock),
+        Arc::new(scorer_mock),
+        Arc::new(selector_mock),
+        Arc::new(post_filter_mock),
+        redis_side_effect,
+    );
+
+    let query = ScoredPostsQuery {
+        user_id: 123,
+        request_id: "test_redis".to_string(),
+        user_action_sequence: Some(UserActionSequence::default()),
+        in_network_only: false,
+        ..Default::default()
+    };
+
+    let candidates = pipeline.process(query).await.unwrap();
+
+    assert!(!candidates.is_empty());
+
+    // Verify Redis was written to
+    let client = redis::Client::open(redis_url).unwrap();
+    let mut con = client.get_multiplexed_async_connection().await.unwrap();
+    let value: String = redis::cmd("GET").arg("request:test_redis").query_async(&mut con).await.unwrap();
+    assert_eq!(value, "user:123:candidates:2");
+
+    // Clean up
+    redis_container.stop().await.expect("Failed to stop Redis container");
 }
