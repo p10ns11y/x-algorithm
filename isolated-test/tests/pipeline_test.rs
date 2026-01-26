@@ -1,5 +1,13 @@
 use std::sync::Arc;
-use mockall::automock;
+use tokio_postgres::NoTls;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use testcontainers_modules::testcontainers::ImageExt;
+use testcontainers_modules::kafka::Kafka;
+use testcontainers_modules::redis::Redis;
+use testcontainers_modules::postgres::Postgres;
+use rdkafka::producer::{FutureProducer};
+use rdkafka::consumer::{StreamConsumer};
+use rdkafka::ClientConfig;
 
 // Local definitions for missing types
 pub type UserQuery = ScoredPostsQuery;
@@ -231,4 +239,69 @@ async fn test_pipeline_error_case() {
     let result = pipeline.process(query).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err(), "Phoenix error");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_integration_with_external_services() {
+    // Start Kafka container
+    let kafka_container = Kafka::default()
+        .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "true")
+        .start()
+        .await
+        .expect("Failed to start Kafka container");
+    let kafka_host = kafka_container.get_host().await.unwrap();
+    let kafka_port = kafka_container.get_host_port_ipv4(9092).await.unwrap();
+    let kafka_brokers = format!("{}:{}", kafka_host, kafka_port);
+
+    // Basic Kafka connection check
+    let _producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &kafka_brokers)
+        .create()
+        .expect("Producer creation failed");
+    let _consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &kafka_brokers)
+        .set("group.id", "test-group")
+        .create()
+        .expect("Consumer creation failed");
+
+    // Start Redis container
+    let redis_container = Redis::default().start().await.expect("Failed to start Redis container");
+    let redis_host = redis_container.get_host().await.unwrap();
+    let redis_port = redis_container.get_host_port_ipv4(6379).await.unwrap();
+    let redis_url = format!("redis://{}:{}", redis_host, redis_port);
+
+    // Test Redis ping
+    let client = redis::Client::open(redis_url).expect("Failed to create Redis client");
+    let mut con = client.get_multiplexed_async_connection().await.expect("Failed to connect to Redis");
+    let pong: String = redis::cmd("PING").query_async(&mut con).await.expect("Failed to ping Redis");
+    assert_eq!(pong, "PONG");
+
+    // Start Postgres container
+    let postgres_container = Postgres::default()
+        .with_env_var("POSTGRES_DB", "testdb")
+        .with_env_var("POSTGRES_USER", "testuser")
+        .with_env_var("POSTGRES_PASSWORD", "testpass")
+        .start()
+        .await
+        .expect("Failed to start Postgres container");
+    let postgres_host = postgres_container.get_host().await.unwrap();
+    let postgres_port = postgres_container.get_host_port_ipv4(5432).await.unwrap();
+    let postgres_url = format!("postgresql://testuser:testpass@{}:{}/testdb", postgres_host, postgres_port);
+
+    // Test Postgres simple query
+    let (client, connection) = tokio_postgres::connect(&postgres_url, NoTls).await.expect("Failed to connect to Postgres");
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("connection error: {}", e);
+        }
+    });
+    let row = client.query_one("SELECT 42", &[]).await.expect("Failed to execute simple query");
+    let result: i32 = row.get(0);
+    assert_eq!(result, 42);
+
+    // Clean up
+    kafka_container.stop().await.expect("Failed to stop Kafka container");
+    redis_container.stop().await.expect("Failed to stop Redis container");
+    postgres_container.stop().await.expect("Failed to stop Postgres container");
 }

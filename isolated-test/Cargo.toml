@@ -10,3 +10,10 @@ proptest = "=1.4.0"
 thiserror = "1.0"
 async-trait = "0.1"
 futures = "0.3"
+
+[dev-dependencies]
+testcontainers = "0.20"
+testcontainers-modules = { version = "0.7", features = ["kafka", "redis", "postgres"] }
+rdkafka = "0.37"
+redis = { version = "0.27", features = ["aio", "tokio-comp"] }
+tokio-postgres = "0.7"
