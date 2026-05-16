@@ -15,7 +15,7 @@ pub struct ScoredPostsQuery {
     pub in_network_only: bool,
     pub is_bottom_request: bool,
     pub bloom_filter_entries: Vec<ImpressionBloomFilterEntry>,
-    pub user_action_sequence: Option<xai_recsys_proto::UserActionSequence>,
+    pub user_action_sequence: Option<crate::proto::UserActionSequence>,
     pub user_features: UserFeatures,
     pub request_id: String,
 }

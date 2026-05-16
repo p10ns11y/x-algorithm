@@ -1,0 +1,19 @@
+[package]
+name = "candidate-pipeline"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace dependencies
+serde = { workspace = true, features = ["derive"] }
+prost = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+futures = { workspace = true }
+
+# Additional dependencies
+thiserror = "1.0"
+
+[lib]
+path = "lib.rs"

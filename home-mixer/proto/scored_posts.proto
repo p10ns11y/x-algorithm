@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package home_mixer;
+
+// Request to fetch scored posts for a user.
+message ScoredPostsRequest {
+  int64 user_id = 1;              // The ID of the user requesting the feed.
+  int32 max_results = 2;          // Maximum number of posts to return (default: 20).
+  optional int64 since_id = 3;    // Optional: Fetch posts after this ID.
+  optional string context = 4;    // Optional: Additional context (e.g., "for_you" or "following").
+}
+
+// A single scored post in the response.
+message ScoredPost {
+  int64 post_id = 1;              // Unique ID of the post.
+  string content = 2;             // Text content of the post.
+  int64 author_id = 3;            // ID of the post's author.
+  double score = 4;               // Computed relevance score (higher is better).
+  repeated string engagement_predictions = 5;  // Predicted engagements (e.g., ["like:0.8", "reply:0.2"]).
+  optional string media_url = 6;  // Optional: URL to attached media.
+}
+
+// Response containing ranked posts.
+message ScoredPostsResponse {
+  repeated ScoredPost posts = 1;  // List of scored and ranked posts.
+  optional string next_token = 2; // Optional: Token for pagination.
+}
+
+// The gRPC service for scored posts.
+service ScoredPostsService {
+  // Get scored and ranked posts for the user.
+  rpc GetScoredPosts(ScoredPostsRequest) returns (ScoredPostsResponse);
+}

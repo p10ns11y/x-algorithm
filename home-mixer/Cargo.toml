@@ -4,10 +4,23 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+# Workspace dependencies
+serde = { workspace = true, features = ["derive"] }
+prost = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+futures = { workspace = true }
+
+# Local crate dependencies
+candidate-pipeline = { path = "../candidate-pipeline" }
+
+# Additional dependencies
 clap = "4.0"
-log = "0.4"
-tonic = "0.10"
 tonic-reflection = "0.10"
+axum = "0.6"
+rand = "0.8"
+async-trait = "0.1"
 
 [lib]
 path = "lib.rs"

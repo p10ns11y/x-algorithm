@@ -3,6 +3,7 @@ mod candidate_pipeline;
 pub mod clients; // Excluded from open source release for security reasons
 mod filters;
 pub mod params; // Excluded from open source release for security reasons
+mod proto;
 mod query_hydrators;
 pub mod scorers;
 mod selectors;

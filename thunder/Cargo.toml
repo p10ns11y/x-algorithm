@@ -1,0 +1,27 @@
+[package]
+name = "thunder"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Workspace dependencies
+serde = { workspace = true, features = ["derive"] }
+prost = { workspace = true }
+tonic = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+futures = { workspace = true }
+
+# Local crate dependencies
+candidate-pipeline = { path = "../candidate-pipeline" }
+
+# Additional dependencies
+clap = "4.0"
+rdkafka = { version = "0.34", features = ["cmake-build"] }
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "thunder"
+path = "main.rs"
